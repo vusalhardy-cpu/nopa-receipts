@@ -56,6 +56,7 @@ IIKO_LOGIN = _env("IIKO_LOGIN", "APIBot")
 IIKO_PASSWORD = _env("IIKO_PASSWORD", "NopaBot2024")
 REPORT_TIME = _env("REPORT_TIME", "23:59")
 ADMIN_CACHE_SEC = 600
+TEMP_MESSAGE_SEC = 300  # /report and setup replies disappear after 5 minutes
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", level=logging.INFO
@@ -139,6 +140,16 @@ class DB:
             " VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
             (chat_id, message_id, user_id, user_name, posted_at_utc.isoformat(), caption),
         )
+
+    def photo_ids(self, chat_id, start_utc, end_utc):
+        rows = self.execute(
+            "SELECT message_id FROM photos WHERE chat_id = ? AND posted_at >= ? AND posted_at < ?",
+            (chat_id, start_utc.isoformat(), end_utc.isoformat()),
+        )
+        return [int(r[0]) for r in rows]
+
+    def delete_photo(self, chat_id, message_id):
+        self.execute("DELETE FROM photos WHERE chat_id = ? AND message_id = ?", (chat_id, message_id))
 
     def count_photos(self, chat_id, start_utc, end_utc):
         rows = self.execute(
@@ -363,11 +374,35 @@ async def send(bot, chat_id, text, **kw):
     return await bot.send_message(chat_id=chat_id, text=text, **kw)
 
 
+def _is_gone(error) -> bool:
+    text = str(error).lower()
+    return "not found" in text or "message_id_invalid" in text or "message id invalid" in text
+
+
+async def drop_deleted_photos(bot, chat_id, start_utc, end_utc):
+    """Telegram never tells bots about deleted messages. So before counting,
+    re-apply the 👍 reaction to every saved photo: if Telegram says the message
+    is not found, the cashier deleted it and it no longer counts."""
+    for message_id in db.photo_ids(chat_id, start_utc, end_utc):
+        try:
+            await bot.set_message_reaction(chat_id=chat_id, message_id=message_id, reaction="👍")
+        except RetryAfter as e:
+            await asyncio.sleep(float(getattr(e, "retry_after", 5)) + 1)
+        except Exception as e:
+            if _is_gone(e):
+                db.delete_photo(chat_id, message_id)
+                log.info("Photo %s in %s was deleted, not counted", message_id, chat_id)
+            else:
+                log.warning("Reaction check failed for %s: %s (still counted)", message_id, e)
+        await asyncio.sleep(0.1)
+
+
 async def report_for(bot, chat_id, dept_id, dept_name, day: date, preview=False):
     start = datetime.combine(day, dtime(0, 0), tzinfo=BAKU)
-    photo_count = db.count_photos(
-        chat_id, start.astimezone(timezone.utc), (start + timedelta(days=1)).astimezone(timezone.utc)
-    )
+    start_utc = start.astimezone(timezone.utc)
+    end_utc = (start + timedelta(days=1)).astimezone(timezone.utc)
+    await drop_deleted_photos(bot, chat_id, start_utc, end_utc)
+    photo_count = db.count_photos(chat_id, start_utc, end_utc)
     ops, err = [], None
     try:
         ops = await asyncio.to_thread(fetch_operations, dept_id, day)
@@ -378,9 +413,7 @@ async def report_for(bot, chat_id, dept_id, dept_name, day: date, preview=False)
     if preview:
         body = "\n\n".join(build_entry(op, i, len(ops)) for i, op in enumerate(ops, 1))
         text = summary + ("\n\n" + body if body else "")
-        for chunk in split_message(text):
-            await send(bot, chat_id, chunk)
-        return
+        return [await send(bot, chat_id, chunk) for chunk in split_message(text)]
     await send(bot, chat_id, summary)
     for i, op in enumerate(ops, 1):
         await asyncio.sleep(1)
@@ -419,6 +452,14 @@ async def _delete_later(context: ContextTypes.DEFAULT_TYPE):
         await context.bot.delete_message(data["chat_id"], data["message_id"])
     except Exception:
         pass
+
+
+def delete_after(context, chat_id, messages, seconds=TEMP_MESSAGE_SEC):
+    for m in messages or []:
+        if m is not None:
+            context.job_queue.run_once(
+                _delete_later, seconds, data={"chat_id": chat_id, "message_id": m.message_id}
+            )
 
 
 async def warn(context, chat_id, text, seconds=20):
@@ -490,18 +531,32 @@ async def cmd_branch(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await is_admin(context, chat.id, msg):
         await safe_delete(msg)
         return
+    current = db.get_branch(chat.id)
+    if current:
+        sender = await context.bot.get_chat_member(chat.id, msg.from_user.id) if msg.from_user else None
+        if not sender or sender.status != "creator":
+            await safe_delete(msg)
+            await warn(
+                context,
+                chat.id,
+                f"🔒 Bu qrup artıq {current[1]} filialına bağlıdır. Yalnız qrupun sahibi dəyişə bilər.",
+                60,
+            )
+            return
     query = normalize(" ".join(context.args))
     try:
         depts = await asyncio.to_thread(fetch_departments)
     except Exception:
         log.exception("Department list failed")
-        await msg.reply_text("⚠️ iiko-dan filial siyahısı alınmadı. Bir az sonra yenidən yoxlayın.")
+        await safe_delete(msg)
+        await warn(context, chat.id, "⚠️ iiko-dan filial siyahısı alınmadı. Bir az sonra yenidən yoxlayın.", 60)
         return
     hits = [d for d in depts if query and query in normalize(d[1])]
     if len(hits) != 1:
         names = "\n".join(f"• {n}" for _, n in depts)
-        await msg.reply_text(
-            "Filialı yazın, məsələn: /branch xalqlar\n\niiko-dakı filiallar:\n" + names
+        await safe_delete(msg)
+        await warn(
+            context, chat.id, "Filialı yazın, məsələn: /branch xalqlar\n\niiko-dakı filiallar:\n" + names, 120
         )
         return
     dept_id, dept_name = hits[0]
@@ -515,12 +570,14 @@ async def cmd_branch(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if can_delete
         else "\n\n⚠️ Botu admin edin və 'Delete messages' icazəsini verin, yoxsa əlavə mesajları silə bilməz."
     )
-    await context.bot.send_message(
-        chat_id=chat.id,
-        text=f"✅ Bu qrup: {dept_name}\n"
+    await warn(
+        context,
+        chat.id,
+        f"✅ Bu qrup: {dept_name}\n"
         f"Hər qaytarma və gəlirsizdən sonra qəbzin şəklini buraya göndərin, yazısız.\n"
         f"Qrupda yalnız şəkil göndərilir, başqa mesajlar silinir.\n"
         f"Hesabat hər gün {REPORT_TIME}-da." + note,
+        TEMP_MESSAGE_SEC,
     )
 
 
@@ -534,7 +591,8 @@ async def cmd_report(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     branch = db.get_branch(chat.id)
     if not branch:
-        await msg.reply_text("Əvvəlcə filialı təyin edin: /branch xalqlar")
+        await safe_delete(msg)
+        await warn(context, chat.id, "Əvvəlcə filialı təyin edin: /branch xalqlar", 60)
         return
     day = datetime.now(BAKU).date()
     if context.args:
@@ -545,7 +603,8 @@ async def cmd_report(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await warn(context, chat.id, "Tarix formatı: /report 2026-12-17", 20)
             return
     await safe_delete(msg)
-    await report_for(context.bot, chat.id, branch[0], branch[1], day, preview=True)
+    sent = await report_for(context.bot, chat.id, branch[0], branch[1], day, preview=True)
+    delete_after(context, chat.id, sent)
 
 
 async def on_private(update: Update, context: ContextTypes.DEFAULT_TYPE):
