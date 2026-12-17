@@ -1,0 +1,4 @@
+python-telegram-bot[job-queue]==21.6
+psycopg[binary]==3.2.3
+requests==2.32.3
+tzdata==2024.2
