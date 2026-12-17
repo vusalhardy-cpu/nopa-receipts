@@ -44,12 +44,17 @@ from telegram.ext import (
 
 # ── CONFIG ────────────────────────────────────────────────────────────────────
 BAKU = ZoneInfo("Asia/Baku")
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
-DATABASE_URL = os.environ.get("DATABASE_URL", "")
-IIKO_HOST = os.environ.get("IIKO_HOST", "https://nopa-coffee-co.iiko.it").rstrip("/")
-IIKO_LOGIN = os.environ.get("IIKO_LOGIN", "APIBot")
-IIKO_PASSWORD = os.environ.get("IIKO_PASSWORD", "NopaBot2024")
-REPORT_TIME = os.environ.get("REPORT_TIME", "23:59")
+def _env(name, default=""):
+    # strip spaces/line breaks that sneak in when pasting values into Railway
+    return (os.environ.get(name) or default).strip()
+
+
+BOT_TOKEN = _env("BOT_TOKEN")
+DATABASE_URL = _env("DATABASE_URL")
+IIKO_HOST = _env("IIKO_HOST", "https://nopa-coffee-co.iiko.it").rstrip("/")
+IIKO_LOGIN = _env("IIKO_LOGIN", "APIBot")
+IIKO_PASSWORD = _env("IIKO_PASSWORD", "NopaBot2024")
+REPORT_TIME = _env("REPORT_TIME", "23:59")
 ADMIN_CACHE_SEC = 600
 
 logging.basicConfig(
