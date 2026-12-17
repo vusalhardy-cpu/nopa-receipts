@@ -14,8 +14,9 @@ Environment variables:
   DATABASE_URL    Railway Postgres URL (falls back to a local SQLite file)
   IIKO_HOST       default https://nopa-coffee-co.iiko.it
   IIKO_LOGIN      default APIBot
-  IIKO_PASSWORD   default NopaBot2024
-  REPORT_TIME     default 23:59 (Baku time)
+  IIKO_PASSWORD   required for iiko (set in Railway Variables, never in code)
+  REPORT_TIME     default 00:30 (Baku time). A time after midnight reports the
+                  previous day; the day then runs from that time to that time.
 """
 
 import asyncio
@@ -53,9 +54,13 @@ BOT_TOKEN = _env("BOT_TOKEN")
 DATABASE_URL = _env("DATABASE_URL")
 IIKO_HOST = _env("IIKO_HOST", "https://nopa-coffee-co.iiko.it").rstrip("/")
 IIKO_LOGIN = _env("IIKO_LOGIN", "APIBot")
-IIKO_PASSWORD = _env("IIKO_PASSWORD", "NopaBot2024")
-REPORT_TIME = _env("REPORT_TIME", "23:59")
+IIKO_PASSWORD = _env("IIKO_PASSWORD")
+REPORT_TIME = _env("REPORT_TIME", "00:30")
 ADMIN_CACHE_SEC = 600
+_RH, _RM = map(int, REPORT_TIME.split(":"))
+# Business day boundary: a report time after midnight (before noon) is also the
+# cut-off, so a receipt posted at 00:10 still belongs to the previous day.
+DAY_CUTOFF = dtime(_RH, _RM) if _RH < 12 else dtime(0, 0)
 TEMP_MESSAGE_SEC = 300  # /report and setup replies disappear after 5 minutes
 
 logging.basicConfig(
@@ -164,6 +169,8 @@ db: DB = None  # set in main()
 
 # ── IIKO ──────────────────────────────────────────────────────────────────────
 def iiko_token():
+    if not IIKO_PASSWORD:
+        raise RuntimeError("IIKO_PASSWORD is not set in Railway Variables")
     pwd = hashlib.sha1(IIKO_PASSWORD.encode()).hexdigest()
     r = requests.get(
         f"{IIKO_HOST}/resto/api/auth", params={"login": IIKO_LOGIN, "pass": pwd}, timeout=20
@@ -397,8 +404,17 @@ async def drop_deleted_photos(bot, chat_id, start_utc, end_utc):
         await asyncio.sleep(0.1)
 
 
+def business_day(now: datetime) -> date:
+    """The business day a moment belongs to (days run from DAY_CUTOFF to DAY_CUTOFF)."""
+    now = now.astimezone(BAKU)
+    d = now.date()
+    if now.time() < DAY_CUTOFF:
+        d -= timedelta(days=1)
+    return d
+
+
 async def report_for(bot, chat_id, dept_id, dept_name, day: date, preview=False):
-    start = datetime.combine(day, dtime(0, 0), tzinfo=BAKU)
+    start = datetime.combine(day, DAY_CUTOFF, tzinfo=BAKU)
     start_utc = start.astimezone(timezone.utc)
     end_utc = (start + timedelta(days=1)).astimezone(timezone.utc)
     await drop_deleted_photos(bot, chat_id, start_utc, end_utc)
@@ -422,7 +438,8 @@ async def report_for(bot, chat_id, dept_id, dept_name, day: date, preview=False)
 
 
 async def nightly(context: ContextTypes.DEFAULT_TYPE):
-    day = datetime.now(BAKU).date()
+    # The job fires exactly at the cut-off, so look one minute back: that is the day just ended.
+    day = business_day(datetime.now(BAKU) - timedelta(minutes=1))
     for chat_id, dept_id, dept_name in db.all_branches():
         try:
             await report_for(context.bot, chat_id, dept_id, dept_name, day)
@@ -594,7 +611,7 @@ async def cmd_report(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await safe_delete(msg)
         await warn(context, chat.id, "Əvvəlcə filialı təyin edin: /branch xalqlar", 60)
         return
-    day = datetime.now(BAKU).date()
+    day = business_day(datetime.now(BAKU))
     if context.args:
         try:
             day = date.fromisoformat(context.args[0])
@@ -632,8 +649,7 @@ def main():
     app.add_handler(MessageHandler(filters.ChatType.GROUPS & ~filters.StatusUpdate.ALL, on_group_message))
     app.add_error_handler(on_error)
 
-    hh, mm = map(int, REPORT_TIME.split(":"))
-    app.job_queue.run_daily(nightly, time=dtime(hh, mm, tzinfo=BAKU), name="nightly")
+    app.job_queue.run_daily(nightly, time=dtime(_RH, _RM, tzinfo=BAKU), name="nightly")
 
     log.info("NOPA Receipts Bot running. iiko=%s, report at %s", IIKO_HOST, REPORT_TIME)
     # drop_pending_updates=False: photos sent during a redeploy are still received.
