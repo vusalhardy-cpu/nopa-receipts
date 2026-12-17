@@ -61,7 +61,7 @@ _RH, _RM = map(int, REPORT_TIME.split(":"))
 # Business day boundary: a report time after midnight (before noon) is also the
 # cut-off, so a receipt posted at 00:10 still belongs to the previous day.
 DAY_CUTOFF = dtime(_RH, _RM) if _RH < 12 else dtime(0, 0)
-TEMP_MESSAGE_SEC = 300  # /report and setup replies disappear after 5 minutes
+TEMP_MESSAGE_SEC = 30  # /report and setup replies disappear after 30 seconds
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", level=logging.INFO
@@ -557,7 +557,7 @@ async def cmd_branch(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 context,
                 chat.id,
                 f"🔒 Bu qrup artıq {current[1]} filialına bağlıdır. Yalnız qrupun sahibi dəyişə bilər.",
-                60,
+                TEMP_MESSAGE_SEC,
             )
             return
     query = normalize(" ".join(context.args))
@@ -566,14 +566,14 @@ async def cmd_branch(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception:
         log.exception("Department list failed")
         await safe_delete(msg)
-        await warn(context, chat.id, "⚠️ iiko-dan filial siyahısı alınmadı. Bir az sonra yenidən yoxlayın.", 60)
+        await warn(context, chat.id, "⚠️ iiko-dan filial siyahısı alınmadı. Bir az sonra yenidən yoxlayın.", TEMP_MESSAGE_SEC)
         return
     hits = [d for d in depts if query and query in normalize(d[1])]
     if len(hits) != 1:
         names = "\n".join(f"• {n}" for _, n in depts)
         await safe_delete(msg)
         await warn(
-            context, chat.id, "Filialı yazın, məsələn: /branch xalqlar\n\niiko-dakı filiallar:\n" + names, 120
+            context, chat.id, "Filialı yazın, məsələn: /branch xalqlar\n\niiko-dakı filiallar:\n" + names, TEMP_MESSAGE_SEC
         )
         return
     dept_id, dept_name = hits[0]
@@ -609,7 +609,7 @@ async def cmd_report(update: Update, context: ContextTypes.DEFAULT_TYPE):
     branch = db.get_branch(chat.id)
     if not branch:
         await safe_delete(msg)
-        await warn(context, chat.id, "Əvvəlcə filialı təyin edin: /branch xalqlar", 60)
+        await warn(context, chat.id, "Əvvəlcə filialı təyin edin: /branch xalqlar", TEMP_MESSAGE_SEC)
         return
     day = business_day(datetime.now(BAKU))
     if context.args:
@@ -617,7 +617,7 @@ async def cmd_report(update: Update, context: ContextTypes.DEFAULT_TYPE):
             day = date.fromisoformat(context.args[0])
         except ValueError:
             await safe_delete(msg)
-            await warn(context, chat.id, "Tarix formatı: /report 2026-12-17", 20)
+            await warn(context, chat.id, "Tarix formatı: /report 2026-12-17", TEMP_MESSAGE_SEC)
             return
     await safe_delete(msg)
     sent = await report_for(context.bot, chat.id, branch[0], branch[1], day, preview=True)
