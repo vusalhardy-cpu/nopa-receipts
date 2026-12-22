@@ -168,11 +168,24 @@ db: DB = None  # set in main()
 
 
 # ── IIKO ──────────────────────────────────────────────────────────────────────
+def _http(method, url, **kw):
+    """iiko request with retries: connections to iiko occasionally drop."""
+    for attempt in range(3):
+        try:
+            return requests.request(method, url, **kw)
+        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
+            if attempt == 2:
+                raise
+            log.warning("iiko connection failed, retrying (%s/2)", attempt + 1)
+            time.sleep(5 * (attempt + 1))
+
+
 def iiko_token():
     if not IIKO_PASSWORD:
         raise RuntimeError("IIKO_PASSWORD is not set in Railway Variables")
     pwd = hashlib.sha1(IIKO_PASSWORD.encode()).hexdigest()
-    r = requests.get(
+    r = _http(
+        "GET",
         f"{IIKO_HOST}/resto/api/auth", params={"login": IIKO_LOGIN, "pass": pwd}, timeout=20
     )
     r.raise_for_status()
@@ -187,7 +200,8 @@ def iiko_logout(token):
 
 
 def iiko_olap(token, body):
-    r = requests.post(
+    r = _http(
+        "POST",
         f"{IIKO_HOST}/resto/api/v2/reports/olap",
         params={"key": token},
         json=body,
@@ -234,10 +248,14 @@ def _group_orders(rows, amount_field, kind):
                 "time": parse_iiko_time(r.get("CloseTime")),
                 "cashier": r.get("Cashier") or "?",
                 "category": r.get("NonCashPaymentType"),
+                "reason": None,
                 "amount": 0.0,
                 "items": [],
             },
         )
+        typed = (r.get("WriteoffReason") or "").strip()
+        if typed and not o["reason"]:
+            o["reason"] = typed
         amount = float(r.get(amount_field) or 0)
         o["amount"] += amount
         dish = (r.get("DishName") or "").strip()
@@ -271,7 +289,8 @@ def fetch_operations(dept_id: str, day: date):
                 "reportType": "SALES",
                 "buildSummary": False,
                 "groupByRowFields": [
-                    "OrderNum", "CloseTime", "Cashier", "NonCashPaymentType", "DishName",
+                    "OrderNum", "CloseTime", "Cashier", "NonCashPaymentType", "WriteoffReason",
+                    "DishName",
                 ],
                 "aggregateFields": ["DishSumInt"],
                 "filters": {
@@ -285,20 +304,118 @@ def fetch_operations(dept_id: str, day: date):
                 },
             },
         )
+        ret_ops = _group_orders(returns, "DishReturnSum", "Qaytarma")
+        if ret_ops:
+            try:
+                _add_return_reasons(token, dept_id, day, ret_ops)
+            except Exception:
+                log.exception("Could not read return reasons; report goes out without them")
     finally:
         iiko_logout(token)
-    ops = _group_orders(returns, "DishReturnSum", "Qaytarma") + _group_orders(
-        writeoffs, "DishSumInt", "Gəlirsiz"
-    )
+    ops = ret_ops + _group_orders(writeoffs, "DishSumInt", "Gəlirsiz")
     far_future = datetime.max.replace(tzinfo=BAKU)
     ops.sort(key=lambda o: o["time"] or far_future)
     return ops
 
 
+# ── RETURN REASONS ────────────────────────────────────────────────────────────
+# iiko does not store a reason on the returned receipt. A return opens a NEW
+# order with the same items; the cashier deletes the changed item there and types
+# the reason on that deletion (OLAP field DeletionComment). The event journal's
+# "orderReturned" event links the two: its comment reads "<new order> - sifarişin
+# yeni nömrəsi."
+_NEW_ORDER_RE = re.compile(r"^\s*(\d+)\s*-")
+NO_ITEM_CHANGE = "məhsul dəyişdirilməyib (ödəniş düzəlişi ola bilər)"
+
+
+def _dept_code(token, dept_id):
+    r = _http(
+        "GET",
+        f"{IIKO_HOST}/resto/api/corporation/departments", params={"key": token}, timeout=30
+    )
+    r.raise_for_status()
+    for item in ET.fromstring(r.content).iter("corporateItemDto"):
+        if item.findtext("id") == dept_id:
+            return (item.findtext("code") or "").strip() or None
+    return None
+
+
+def _return_links(token, day: date, dept_code):
+    """{returned order number: new order number} from the event journal."""
+    r = _http(
+        "GET",
+        f"{IIKO_HOST}/resto/api/events",
+        params={
+            "key": token,
+            "from_time": f"{day.isoformat()}T00:00:00.000",
+            "to_time": f"{(day + timedelta(days=1)).isoformat()}T06:00:00.000",
+        },
+        timeout=180,
+    )
+    r.raise_for_status()
+    links = {}
+    for ev in ET.fromstring(r.content).iter("event"):
+        if ev.findtext("type") != "orderReturned":
+            continue
+        if dept_code and (ev.findtext("departmentId") or "").strip() != dept_code:
+            continue
+        attrs = {a.findtext("name"): a.findtext("value") for a in ev.findall("attribute")}
+        try:
+            returned = int(float(attrs.get("orderNum") or ""))
+        except ValueError:
+            continue
+        m = _NEW_ORDER_RE.match(attrs.get("comment") or "")
+        if m:
+            links[returned] = int(m.group(1))
+    return links
+
+
+def _deletion_comments(token, dept_id, day: date, order_nums):
+    """{order number: [typed deletion reasons]} for the given orders."""
+    rows = iiko_olap(
+        token,
+        {
+            "reportType": "SALES",
+            "buildSummary": False,
+            "groupByRowFields": ["OrderNum", "DeletionComment"],
+            "aggregateFields": ["DishSumInt"],
+            "filters": {
+                "Department.Id": {"filterType": "IncludeValues", "values": [dept_id]},
+                "OpenDate.Typed": {
+                    "filterType": "DateRange",
+                    "periodType": "CUSTOM",
+                    "from": day.isoformat(),
+                    "to": (day + timedelta(days=1)).isoformat(),
+                    "includeLow": True,
+                    "includeHigh": True,
+                },
+            },
+        },
+    )
+    out = {}
+    for r in rows:
+        num, text = r.get("OrderNum"), (r.get("DeletionComment") or "").strip()
+        if num in order_nums and text and text not in out.setdefault(num, []):
+            out[num].append(text)
+    return out
+
+
+def _add_return_reasons(token, dept_id, day: date, ret_ops):
+    links = _return_links(token, day, _dept_code(token, dept_id))
+    new_orders = {links[o["order"]] for o in ret_ops if o["order"] in links}
+    comments = _deletion_comments(token, dept_id, day, new_orders) if new_orders else {}
+    for o in ret_ops:
+        new = links.get(o["order"])
+        if new is None:
+            continue  # link not found: show no reason line rather than a wrong one
+        o["reason"] = "; ".join(comments.get(new, [])) or NO_ITEM_CHANGE
+
+
 def fetch_departments():
     token = iiko_token()
     try:
-        r = requests.get(
+        r = _http(
+        "GET",
             f"{IIKO_HOST}/resto/api/corporation/departments", params={"key": token}, timeout=20
         )
         r.raise_for_status()
@@ -356,6 +473,8 @@ def build_entry(op, idx, total):
     lines = [f"🧾 {idx}/{total} · {label} · ⏰ {_hm(op['time'])} · {op['amount']:.2f} AZN"]
     for dish, amount in op["items"]:
         lines.append(f"   • {dish} — {amount:.2f}")
+    if op.get("reason"):
+        lines.append(f"   📝 {op['reason']}")
     return "\n".join(lines)
 
 
